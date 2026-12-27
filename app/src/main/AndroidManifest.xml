@@ -6,6 +6,7 @@
     <application
         android:label="Face ID"
         android:allowBackup="true"
+        android:largeHeap="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity
             android:name=".MainActivity"

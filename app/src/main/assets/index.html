@@ -5154,13 +5154,15 @@ return a / b;`,aie=`
 
 <script>
 "use strict";
+const SAFE = parseInt(new URLSearchParams(location.search).get("safe") || "0", 10) || 0;
+const NATIVE = window.Android || null;   // bridge provided by the Android app (if any)
 // =====================================================================
 //  Settings  (change these numbers to tune the app)
 // =====================================================================
 const CFG = {
   MODEL_URL: window.__MODEL_URL || "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/",
-  BACKEND: "webgl",         // "webgl" (fast, uses GPU) or "cpu"
-  DET_SIZE: 320,            // detector input: 160 / 224 / 320 / 416 (smaller = faster)
+  BACKEND: SAFE >= 1 ? "cpu" : "webgl",         // "webgl" (fast, uses GPU) or "cpu"
+  DET_SIZE: SAFE >= 1 ? 224 : 320,            // detector input: 160 / 224 / 320 / 416 (smaller = faster)
   DET_SCORE: 0.5,           // face detector confidence
 
   DIST_THRESHOLD: 0.50,     // max distance to accept a face. LOWER = stricter.
@@ -5584,6 +5586,7 @@ async function step() {
   if (S.collect) await enrollStep(faces);
   else { S.ov = null; const tracks = updateTracks(faces); await recognizePass(tracks); }
   S._frames++;
+  if (!S._ready) { S._ready = true; try { NATIVE && NATIVE.ready(); } catch (e) { /* not in the app */ } }
   const t = performance.now();
   if (t - S._t0 >= 1000) { S.fps = S._frames * 1000 / (t - S._t0); S._frames = 0; S._t0 = t; }
 }
@@ -5638,7 +5641,8 @@ async function startCamera() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
     return noCam("The camera is blocked on this page. Open it over https:// or http://localhost, or inside the Android app.");
   try {
-    const vid = { width: { ideal: 640 }, height: { ideal: 480 } };
+    const vid = SAFE >= 2 ? {} : { width: { ideal: 640 }, height: { ideal: 480 } };
+    try { NATIVE && NATIVE.cameraStarting(); } catch (e) { /* not in the app */ }
     const dev = S.devices[S.camIdx];
     if (dev && dev.deviceId) vid.deviceId = { exact: dev.deviceId }; else vid.facingMode = "user";
     const stream = await navigator.mediaDevices.getUserMedia({ video: vid, audio: false });
