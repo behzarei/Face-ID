@@ -100,8 +100,14 @@
     <div class="opts">
       <label><input type="checkbox" id="optMirror" checked> Mirror</label>
       <label><input type="checkbox" id="optDebug"> Show scores</label>
+      <label><a href="#" id="logBtn" style="color:#0067c0">Show log</a></label>
     </div>
   </aside>
+</div>
+
+<div id="logbox" style="display:none;position:fixed;left:0;right:0;bottom:0;z-index:20;background:#fff;padding:8px;box-shadow:0 -4px 20px rgba(0,0,0,.5)">
+  <textarea id="logText" readonly style="width:100%;height:42vh;font:12px/1.3 monospace"></textarea>
+  <button class="btn" id="logClose" style="margin-top:6px">Close log</button>
 </div>
 
 <div id="modal">
@@ -5156,6 +5162,15 @@ return a / b;`,aie=`
 "use strict";
 const SAFE = parseInt(new URLSearchParams(location.search).get("safe") || "0", 10) || 0;
 const NATIVE = window.Android || null;   // bridge provided by the Android app (if any)
+const LOGS = [];
+function dbg(m) {
+  const line = (performance.now() / 1000).toFixed(1) + "s " + m;
+  LOGS.push(line); if (LOGS.length > 80) LOGS.shift();
+  try { NATIVE && NATIVE.log(line); } catch (e) { /* not in the app */ }
+  try { const el = document.getElementById("logText"); if (el) el.value = LOGS.join("\n"); } catch (e) { /* ignore */ }
+}
+window.addEventListener("error", e => dbg("JS ERROR: " + e.message + " (line " + (e.lineno || "?") + ")"));
+window.addEventListener("unhandledrejection", e => dbg("PROMISE ERROR: " + ((e.reason && (e.reason.message || e.reason.name)) || e.reason)));
 // =====================================================================
 //  Settings  (change these numbers to tune the app)
 // =====================================================================
@@ -5559,6 +5574,7 @@ function drawIdle() { ctx.fillStyle = "#282828"; ctx.fillRect(0, 0, cv.width, cv
 function render() {
   if (S.phase !== "run") { drawIdle(); S.detected = null; renderDetected(); return; }
   if (video.readyState < 2 || !ensureLayout()) return;
+  if (!S._v1) { S._v1 = true; dbg("draw: first video frame"); }
   drawVideo();
   if (S.collect) {
     S.detected = null;
@@ -5582,7 +5598,9 @@ function render() {
 async function step() {
   if (S.phase !== "run") return;
   if (video.readyState < 2 || !ensureLayout()) return;
+  if (!S._d1) dbg("detect: first detection starts");
   const faces = await detectFaces();
+  if (!S._d1) { S._d1 = true; dbg("detect: first detection done, faces=" + faces.length); }
   if (S.collect) await enrollStep(faces);
   else { S.ov = null; const tracks = updateTracks(faces); await recognizePass(tracks); }
   S._frames++;
@@ -5645,9 +5663,12 @@ async function startCamera() {
     try { NATIVE && NATIVE.cameraStarting(); } catch (e) { /* not in the app */ }
     const dev = S.devices[S.camIdx];
     if (dev && dev.deviceId) vid.deviceId = { exact: dev.deviceId }; else vid.facingMode = "user";
+    dbg("camera: asking for camera " + JSON.stringify(vid));
     const stream = await navigator.mediaDevices.getUserMedia({ video: vid, audio: false });
+    dbg("camera: got stream " + JSON.stringify(stream.getVideoTracks()[0].getSettings()));
     S.stream = stream; video.srcObject = stream;
     await video.play();
+    dbg("camera: video playing " + video.videoWidth + "x" + video.videoHeight);
     const track = stream.getVideoTracks()[0];
     track.addEventListener("ended", () => { cancelCollect(); noCam("The camera was disconnected."); });
     await listCameras();
@@ -5655,7 +5676,7 @@ async function startCamera() {
     const i = S.devices.findIndex(d => d.deviceId === id); if (i >= 0) S.camIdx = i;
     setPhase("run");
     setMsg(Object.keys(DB).length ? "Ready" : "Ready - no faces saved yet", "info");
-  } catch (e) { console.error(e); noCam(camError(e)); }
+  } catch (e) { console.error(e); dbg("CAMERA ERROR: " + (e && e.name) + " " + (e && e.message)); noCam(camError(e)); }
 }
 
 // =====================================================================
@@ -5719,6 +5740,8 @@ function updateButtons() {
 }
 
 function bindUI() {
+  $("logBtn").onclick = e => { e.preventDefault(); $("logText").value = LOGS.join("\n"); $("logbox").style.display = "block"; };
+  $("logClose").onclick = () => { $("logbox").style.display = "none"; };
   $("saveBtn").onclick = actionSave;
   $("removeBtn").onclick = actionRemove;
   $("cancelBtn").onclick = () => cancelCollect("Save cancelled");
@@ -5741,20 +5764,34 @@ function bindUI() {
 async function loadModels() {
   if (typeof faceapi === "undefined")
     throw new Error("face-api.js could not be loaded. This file needs internet, or use FaceID_offline.html.");
-  try { await faceapi.tf.setBackend(CFG.BACKEND); } catch (e) { /* use default */ }
+  dbg("models: setting backend " + CFG.BACKEND);
+  try { await faceapi.tf.setBackend(CFG.BACKEND); } catch (e) { dbg("setBackend failed: " + e); }
   await faceapi.tf.ready();
   S.backend = faceapi.tf.getBackend();
+  dbg("models: backend ready = " + S.backend);
   const nets = [["tinyFaceDetector", "face detector"], ["faceLandmark68TinyNet", "landmarks"], ["faceRecognitionNet", "face recognition"]];
   for (let i = 0; i < nets.length; i++) {
     $("loadTitle").textContent = `Loading ${nets[i][1]} (${i + 1}/${nets.length})...`;
     await faceapi.nets[nets[i][0]].loadFromUri(MODEL_URL);
+    dbg("models: loaded " + nets[i][1]);
   }
   $("loadTitle").textContent = "Starting...";
   const warm = document.createElement("canvas"); warm.width = warm.height = 150;
-  try { await faceapi.nets.faceRecognitionNet.computeFaceDescriptor(warm); } catch (e) { /* warm-up only */ }
+  dbg("models: warm-up start");
+  try { await faceapi.nets.faceRecognitionNet.computeFaceDescriptor(warm); } catch (e) { dbg("warm-up failed: " + e); }
+  dbg("models: warm-up done");
 }
 
 async function init() {
+  dbg("start: safe level " + SAFE + " | " + navigator.userAgent);
+  if (SAFE === 0) {
+    dbg("probe: creating a WebGL context");
+    try {
+      const c = document.createElement("canvas"), g = c.getContext("webgl2") || c.getContext("webgl");
+      if (!g) dbg("WebGL: not available");
+      else { const x = g.getExtension("WEBGL_debug_renderer_info"); dbg("WebGL: " + (x ? g.getParameter(x.UNMASKED_RENDERER_WEBGL) : g.getParameter(g.RENDERER)) + " / " + g.getParameter(g.VERSION)); }
+    } catch (e) { dbg("WebGL probe error: " + e); }
+  }
   bindUI(); renderList(); renderDetected();
   if (!S.storageOk) setMsg("Browser storage is blocked: saved faces will be lost when you reload.", "warn");
   try { await loadModels(); }

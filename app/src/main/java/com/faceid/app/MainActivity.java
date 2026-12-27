@@ -2,9 +2,18 @@ package com.faceid.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.DialogInterface;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
@@ -15,6 +24,8 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
 import androidx.webkit.WebViewAssetLoader;
 
@@ -23,11 +34,21 @@ public class MainActivity extends Activity {
     private PermissionRequest pending;
     private SharedPreferences sp;
 
+    // Everything the page / app reports is written to storage immediately, so after a crash
+    // the next start can show what happened last.
+    private synchronized void appendLog(String line) {
+        String old = sp.getString("log", "");
+        String all = old + line + "\n";
+        if (all.length() > 8000) all = all.substring(all.length() - 8000);
+        sp.edit().putString("log", all).commit();
+    }
+
     // Safe level: 0 = normal, 1 = CPU backend, 2 = CPU + plain camera settings.
     // It goes up by one each time the app crashes while starting the camera.
     private class Bridge {
         @JavascriptInterface public void cameraStarting() { sp.edit().putBoolean("pending", true).commit(); }
-        @JavascriptInterface public void ready() { sp.edit().putBoolean("pending", false).commit(); }
+        @JavascriptInterface public void ready() { sp.edit().putBoolean("pending", false).commit(); appendLog("READY: first face detection worked"); }
+        @JavascriptInterface public void log(String line) { appendLog(line); }
     }
 
     @Override
@@ -35,11 +56,36 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         sp = getSharedPreferences("faceid", MODE_PRIVATE);
+
+        // Remember Java crashes
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            public void uncaughtException(Thread t, Throwable e) {
+                try {
+                    appendLog("JAVA CRASH: " + Log.getStackTraceString(e));
+                    sp.edit().putBoolean("report", true).commit();
+                } catch (Throwable ignore) { }
+                if (prev != null) prev.uncaughtException(t, e);
+            }
+        });
+
         int level = sp.getInt("level", 0);
-        if (sp.getBoolean("pending", false)) {          // last run died while starting the camera
+        boolean wasPending = sp.getBoolean("pending", false);
+        boolean needReport = wasPending || sp.getBoolean("running", false) || sp.getBoolean("report", false);
+        String prevLog = sp.getString("log", "");
+        if (wasPending) {                                // last run died while starting the camera
             level = Math.min(2, level + 1);
             sp.edit().putInt("level", level).putBoolean("pending", false).commit();
         }
+        sp.edit().putString("log", "").putBoolean("running", true).putBoolean("report", false).commit();
+
+        String info = "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") " + Build.MANUFACTURER + " "
+                + Build.MODEL + " hw=" + Build.HARDWARE + " abi=" + Build.SUPPORTED_ABIS[0] + " | safe level " + level;
+        if (Build.VERSION.SDK_INT >= 26) {
+            try { PackageInfo pi = WebView.getCurrentWebViewPackage(); if (pi != null) info += " | WebView " + pi.packageName + " " + pi.versionName; }
+            catch (Throwable ignore) { }
+        }
+        appendLog("APP: " + info);
 
         web = new WebView(this);
         setContentView(web);
@@ -63,8 +109,9 @@ public class MainActivity extends Activity {
             public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) {
                 // The web engine crashed (graphics driver, memory...). Do not crash the app:
                 // go one safe level up and start again.
+                appendLog("WEB ENGINE CRASHED: didCrash=" + d.didCrash());
                 int lvl = sp.getInt("level", 0);
-                sp.edit().putBoolean("pending", false).commit();
+                sp.edit().putBoolean("pending", false).putBoolean("report", true).commit();
                 if (lvl >= 2) {
                     Toast.makeText(MainActivity.this, "The web engine keeps crashing on this device.", Toast.LENGTH_LONG).show();
                     finish();
@@ -89,11 +136,49 @@ public class MainActivity extends Activity {
                     }
                 });
             }
+            @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage m) {
+                if (m.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR)
+                    appendLog("CONSOLE ERROR: " + m.message());
+                return super.onConsoleMessage(m);
+            }
         });
 
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
-        web.loadUrl("https://appassets.androidplatform.net/assets/index.html?safe=" + level);
+
+        final String url = "https://appassets.androidplatform.net/assets/index.html?safe=" + level;
+        if (needReport && prevLog.length() > 0) showReport(prevLog, url);
+        else web.loadUrl(url);
+    }
+
+    // Text box with what happened during the last run (select / copy / screenshot it)
+    private void showReport(final String text, final String url) {
+        final String shown = "(If you only closed the app normally, ignore this.)\n"
+                + "What happened during the last run:\n\n" + text;
+        TextView tv = new TextView(this);
+        tv.setText(shown);
+        tv.setTextIsSelectable(true);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(11);
+        tv.setPadding(24, 16, 24, 16);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle("Report from the last run")
+                .setView(sv)
+                .setPositiveButton("Continue", null)
+                .setNeutralButton("Copy", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        cm.setPrimaryClip(ClipData.newPlainText("FaceID report", shown));
+                        Toast.makeText(MainActivity.this, "Copied", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    public void onDismiss(DialogInterface d) { web.loadUrl(url); }
+                })
+                .show();
     }
 
     @Override
@@ -108,5 +193,9 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onDestroy() { if (web != null) web.destroy(); super.onDestroy(); }
+    protected void onDestroy() {
+        sp.edit().putBoolean("running", false).commit();   // normal exit
+        if (web != null) web.destroy();
+        super.onDestroy();
+    }
 }
