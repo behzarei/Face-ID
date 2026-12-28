@@ -5162,6 +5162,7 @@ return a / b;`,aie=`
 "use strict";
 const SAFE = parseInt(new URLSearchParams(location.search).get("safe") || "0", 10) || 0;
 const NATIVE = window.Android || null;   // bridge provided by the Android app (if any)
+const NATIVECAM = SAFE >= 2 && !!NATIVE && ("camStart" in NATIVE);
 const LOGS = [];
 function dbg(m) {
   const line = (performance.now() / 1000).toFixed(1) + "s " + m;
@@ -5216,6 +5217,34 @@ const FONT = '"Segoe UI", Roboto, Arial, sans-serif';
 // =====================================================================
 const $ = id => document.getElementById(id);
 const video = $("cam"), cv = $("view"), ctx = cv.getContext("2d");
+// Native camera: frames come from the Android app as JPEG pictures and are drawn on this canvas
+const camCanvas = document.createElement("canvas"); camCanvas.width = camCanvas.height = 0;
+const camCtx = camCanvas.getContext("2d");
+const camImg = new Image();
+let camHave = false, camSeq = -1, camBusy = false, nativeOn = false;
+const SRC = NATIVECAM ? camCanvas : video;          // what the detector / drawing reads from
+const frameReady = () => NATIVECAM ? camHave : video.readyState >= 2;
+const srcW = () => NATIVECAM ? camCanvas.width : video.videoWidth;
+const srcH = () => NATIVECAM ? camCanvas.height : video.videoHeight;
+function nativePump() {
+  if (!nativeOn) return;
+  try {
+    const seq = NATIVE.frameSeq();
+    if (seq !== camSeq && !camBusy) {
+      const b64 = NATIVE.getFrame();
+      if (b64) {
+        camBusy = true;
+        camImg.onload = () => {
+          if (camCanvas.width !== camImg.naturalWidth || camCanvas.height !== camImg.naturalHeight) { camCanvas.width = camImg.naturalWidth; camCanvas.height = camImg.naturalHeight; }
+          camCtx.drawImage(camImg, 0, 0); camHave = true; camSeq = seq; camBusy = false;
+        };
+        camImg.onerror = () => { camBusy = false; };
+        camImg.src = "data:image/jpeg;base64," + b64;
+      }
+    }
+  } catch (e) { dbg("native frame error: " + e); }
+  setTimeout(nativePump, 25);
+}
 const crop150 = document.createElement("canvas"); crop150.width = crop150.height = 150;
 const c150 = crop150.getContext("2d");
 const q112 = document.createElement("canvas"); q112.width = q112.height = 112;
@@ -5336,7 +5365,7 @@ function photoQuality(canvas) {
 // =====================================================================
 async function detectFaces() {
   const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: CFG.DET_SIZE, scoreThreshold: CFG.DET_SCORE });
-  const res = await faceapi.detectAllFaces(video, opts).withFaceLandmarks(true);
+  const res = await faceapi.detectAllFaces(SRC, opts).withFaceLandmarks(true);
   return res.map(r => {
     const b = r.detection.box, ab = r.alignedRect.box;
     return { x: b.x, y: b.y, w: b.width, h: b.height, score: r.detection.score,
@@ -5346,7 +5375,7 @@ async function detectFaces() {
 // Copy the aligned face region of the raw camera picture into crop150
 function cropFace(f) {
   const side = Math.max(f.aw, f.ah), cx = f.ax + f.aw / 2, cy = f.ay + f.ah / 2;
-  c150.drawImage(video, cx - side / 2, cy - side / 2, side, side, 0, 0, 150, 150);
+  c150.drawImage(SRC, cx - side / 2, cy - side / 2, side, side, 0, 0, 150, 150);
   return crop150;
 }
 async function fingerprint(canvas) {
@@ -5362,7 +5391,7 @@ const vy = y => y * S.sy;
 const oval = () => ({ cx: S.VW / 2, cy: S.VH * 0.47, rx: S.VH * 0.215, ry: S.VH * 0.278 });
 
 function ensureLayout() {
-  const vw = video.videoWidth, vh = video.videoHeight;
+  const vw = srcW(), vh = srcH();
   if (!vw || !vh) return false;
   const VH = Math.round(960 * vh / vw);
   if (cv.width !== 960 || cv.height !== VH) { cv.width = 960; cv.height = VH; }
@@ -5372,7 +5401,7 @@ function ensureLayout() {
 function drawVideo() {
   ctx.save();
   if (S.mirror) { ctx.translate(S.VW, 0); ctx.scale(-1, 1); }
-  ctx.drawImage(video, 0, 0, S.VW, S.VH);
+  ctx.drawImage(SRC, 0, 0, S.VW, S.VH);
   ctx.restore();
 }
 
@@ -5573,7 +5602,7 @@ function drawIdle() { ctx.fillStyle = "#282828"; ctx.fillRect(0, 0, cv.width, cv
 // so the oval never disappears while the (slow) face detector is thinking.
 function render() {
   if (S.phase !== "run") { drawIdle(); S.detected = null; renderDetected(); return; }
-  if (video.readyState < 2 || !ensureLayout()) return;
+  if (!frameReady() || !ensureLayout()) return;
   if (!S._v1) { S._v1 = true; dbg("draw: first video frame"); }
   drawVideo();
   if (S.collect) {
@@ -5597,7 +5626,7 @@ function render() {
 // Detection + logic: runs in its own loop (no drawing here).
 async function step() {
   if (S.phase !== "run") return;
-  if (video.readyState < 2 || !ensureLayout()) return;
+  if (!frameReady() || !ensureLayout()) return;
   if (!S._d1) dbg("detect: first detection starts");
   const faces = await detectFaces();
   if (!S._d1) { S._d1 = true; dbg("detect: first detection done, faces=" + faces.length); }
@@ -5641,6 +5670,7 @@ function noCam(reason) {
 function stopCamera() {
   if (S.stream) { S.stream.getTracks().forEach(t => t.stop()); S.stream = null; }
   video.srcObject = null;
+  if (NATIVECAM) { nativeOn = false; camHave = false; try { NATIVE.camStop(); } catch (e) { /* ignore */ } }
 }
 function camError(e) {
   const n = e && e.name;
@@ -5656,6 +5686,24 @@ async function listCameras() {
 }
 async function startCamera() {
   stopCamera(); cancelCollect(); setPhase("searching");
+  if (NATIVECAM) {                                   // camera through the Android app (no WebView camera)
+    try {
+      dbg("camera: using the NATIVE Android camera, index " + S.camIdx);
+      NATIVE.cameraStarting();
+      const n = NATIVE.camCount();
+      $("switchBtn").style.display = n > 1 ? "" : "none";
+      const err = NATIVE.camStart(S.camIdx);
+      if (err) throw new Error(err);
+      camSeq = -1; camHave = false; camBusy = false; nativeOn = true; nativePump();
+      const t0 = Date.now();
+      while (!camHave && Date.now() - t0 < 10000) await new Promise(r => setTimeout(r, 50));
+      if (!camHave) throw new Error("The camera gave no picture.");
+      dbg("camera: native first frame " + camCanvas.width + "x" + camCanvas.height);
+      setPhase("run");
+      setMsg(Object.keys(DB).length ? "Ready" : "Ready - no faces saved yet", "info");
+    } catch (e) { dbg("CAMERA ERROR (native): " + (e && e.message)); noCam("Could not open the camera: " + (e && e.message)); }
+    return;
+  }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
     return noCam("The camera is blocked on this page. Open it over https:// or http://localhost, or inside the Android app.");
   try {
@@ -5746,7 +5794,7 @@ function bindUI() {
   $("removeBtn").onclick = actionRemove;
   $("cancelBtn").onclick = () => cancelCollect("Save cancelled");
   $("rescanBtn").onclick = startCamera;
-  $("switchBtn").onclick = () => { S.camIdx = (S.camIdx + 1) % Math.max(1, S.devices.length); startCamera(); };
+  $("switchBtn").onclick = () => { S.camIdx = (S.camIdx + 1) % Math.max(1, NATIVECAM ? NATIVE.camCount() : S.devices.length); startCamera(); };
   $("optMirror").checked = S.mirror;
   $("optMirror").onchange = e => { S.mirror = e.target.checked; S.tracks = []; };
   $("optDebug").onchange = e => { S.debug = e.target.checked; };

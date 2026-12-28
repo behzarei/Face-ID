@@ -10,7 +10,18 @@ import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.graphics.SurfaceTexture;
+import android.graphics.YuvImage;
 import android.graphics.Typeface;
+import android.hardware.Camera;
+import android.util.Base64;
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -33,6 +44,84 @@ public class MainActivity extends Activity {
     private WebView web;
     private PermissionRequest pending;
     private SharedPreferences sp;
+    private String startUrl;
+
+    // ---------- Native camera (old Camera API: works on boards where the WebView camera crashes) ----------
+    private Camera cam;
+    private SurfaceTexture camTexture;
+    private volatile byte[] lastJpeg;
+    private volatile int frameSeq = 0;
+    private long lastEncode = 0;
+    private boolean nativeWanted = false;
+    private int nativeIdx = 0;
+
+    private String openCamera(int idx) {
+        stopNativeCamera();
+        int n = Camera.getNumberOfCameras();
+        if (n == 0) return "No camera found";
+        List<Integer> order = new ArrayList<Integer>();      // front cameras first
+        Camera.CameraInfo info = new Camera.CameraInfo();
+        for (int i = 0; i < n; i++) { Camera.getCameraInfo(i, info); if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) order.add(i); }
+        for (int i = 0; i < n; i++) { Camera.getCameraInfo(i, info); if (info.facing != Camera.CameraInfo.CAMERA_FACING_FRONT) order.add(i); }
+        int real = order.get(((idx % n) + n) % n);
+        appendLog("NATIVE CAMERA: opening camera " + real + " of " + n);
+        cam = Camera.open(real);
+        Camera.Parameters p = cam.getParameters();
+        Camera.Size best = null;
+        for (Camera.Size sz : p.getSupportedPreviewSizes()) {
+            if (best == null || Math.abs(sz.width - 640) + Math.abs(sz.height - 480) < Math.abs(best.width - 640) + Math.abs(best.height - 480)) best = sz;
+        }
+        try {
+            if (best != null) p.setPreviewSize(best.width, best.height);
+            p.setPreviewFormat(ImageFormat.NV21);
+            cam.setParameters(p);
+        } catch (Throwable t) { appendLog("NATIVE CAMERA: setParameters failed: " + t); }
+        camTexture = new SurfaceTexture(10);
+        cam.setPreviewTexture(camTexture);
+        cam.setPreviewCallback(new Camera.PreviewCallback() {
+            public void onPreviewFrame(byte[] data, Camera c) {
+                long now = System.currentTimeMillis();
+                if (now - lastEncode < 60) return;
+                lastEncode = now;
+                try {
+                    Camera.Size sz = c.getParameters().getPreviewSize();
+                    YuvImage yuv = new YuvImage(data, ImageFormat.NV21, sz.width, sz.height, null);
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    yuv.compressToJpeg(new Rect(0, 0, sz.width, sz.height), 75, out);
+                    lastJpeg = out.toByteArray();
+                    frameSeq++;
+                } catch (Throwable t) { appendLog("NATIVE CAMERA: frame error " + t); }
+            }
+        });
+        cam.startPreview();
+        nativeWanted = true; nativeIdx = idx;
+        Camera.Size cs = cam.getParameters().getPreviewSize();
+        appendLog("NATIVE CAMERA: preview started " + cs.width + "x" + cs.height);
+        return null;
+    }
+
+    private void stopNativeCamera() {
+        if (cam != null) {
+            try { cam.setPreviewCallback(null); cam.stopPreview(); } catch (Throwable ignore) { }
+            try { cam.release(); } catch (Throwable ignore) { }
+            cam = null;
+        }
+        if (camTexture != null) { try { camTexture.release(); } catch (Throwable ignore) { } camTexture = null; }
+    }
+
+    private String startNativeCamera(final int idx) {
+        final String[] result = {"timeout (camera did not answer in 8 s)"};
+        final CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(new Runnable() {
+            public void run() {
+                try { String r = openCamera(idx); result[0] = r == null ? "" : r; }
+                catch (Throwable t) { appendLog("NATIVE CAMERA ERROR: " + Log.getStackTraceString(t)); result[0] = "camera error: " + t; }
+                latch.countDown();
+            }
+        });
+        try { latch.await(8, TimeUnit.SECONDS); } catch (InterruptedException ignore) { }
+        return result[0];
+    }
 
     // Everything the page / app reports is written to storage immediately, so after a crash
     // the next start can show what happened last.
@@ -49,6 +138,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void cameraStarting() { sp.edit().putBoolean("pending", true).commit(); }
         @JavascriptInterface public void ready() { sp.edit().putBoolean("pending", false).commit(); appendLog("READY: first face detection worked"); }
         @JavascriptInterface public void log(String line) { appendLog(line); }
+        @JavascriptInterface public int camCount() { try { return Camera.getNumberOfCameras(); } catch (Throwable t) { return 0; } }
+        @JavascriptInterface public String camStart(int idx) { return startNativeCamera(idx); }
+        @JavascriptInterface public void camStop() { nativeWanted = false; runOnUiThread(new Runnable() { public void run() { stopNativeCamera(); } }); }
+        @JavascriptInterface public int frameSeq() { return frameSeq; }
+        @JavascriptInterface public String getFrame() { byte[] j = lastJpeg; return j == null ? "" : Base64.encodeToString(j, Base64.NO_WRAP); }
     }
 
     @Override
@@ -147,13 +241,13 @@ public class MainActivity extends Activity {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
 
-        final String url = "https://appassets.androidplatform.net/assets/index.html?safe=" + level;
-        if (needReport && prevLog.length() > 0) showReport(prevLog, url);
-        else web.loadUrl(url);
+        startUrl = "https://appassets.androidplatform.net/assets/index.html?safe=" + level;
+        if (needReport && prevLog.length() > 0) showReport(prevLog);
+        else web.loadUrl(startUrl);
     }
 
     // Text box with what happened during the last run (select / copy / screenshot it)
-    private void showReport(final String text, final String url) {
+    private void showReport(final String text) {
         final String shown = "(If you only closed the app normally, ignore this.)\n"
                 + "What happened during the last run:\n\n" + text;
         TextView tv = new TextView(this);
@@ -175,8 +269,14 @@ public class MainActivity extends Activity {
                         Toast.makeText(MainActivity.this, "Copied", Toast.LENGTH_SHORT).show();
                     }
                 })
+                .setNegativeButton("Use app camera", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        sp.edit().putInt("level", 2).commit();
+                        startUrl = "https://appassets.androidplatform.net/assets/index.html?safe=2";
+                    }
+                })
                 .setOnDismissListener(new DialogInterface.OnDismissListener() {
-                    public void onDismiss(DialogInterface d) { web.loadUrl(url); }
+                    public void onDismiss(DialogInterface d) { web.loadUrl(startUrl); }
                 })
                 .show();
     }
@@ -193,7 +293,17 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() { stopNativeCamera(); super.onPause(); }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (nativeWanted && cam == null) { try { openCamera(nativeIdx); } catch (Throwable t) { appendLog("NATIVE CAMERA resume error: " + t); } }
+    }
+
+    @Override
     protected void onDestroy() {
+        stopNativeCamera();
         sp.edit().putBoolean("running", false).commit();   // normal exit
         if (web != null) web.destroy();
         super.onDestroy();
