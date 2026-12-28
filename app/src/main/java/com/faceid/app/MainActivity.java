@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
     private boolean nativeWanted = false;
     private int nativeIdx = 0;
 
-    private String openCamera(int idx) {
+    private String openCamera(int idx) throws java.io.IOException {
         stopNativeCamera();
         int n = Camera.getNumberOfCameras();
         if (n == 0) return "No camera found";
