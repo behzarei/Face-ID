@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -54,6 +55,7 @@ public class MainActivity extends Activity {
     private long lastEncode = 0;
     private boolean nativeWanted = false;
     private int nativeIdx = 0;
+    private int prevW = 640, prevH = 480;
 
     private String openCamera(int idx) throws java.io.IOException {
         stopNativeCamera();
@@ -84,18 +86,23 @@ public class MainActivity extends Activity {
                 if (now - lastEncode < 60) return;
                 lastEncode = now;
                 try {
-                    Camera.Size sz = c.getParameters().getPreviewSize();
-                    YuvImage yuv = new YuvImage(data, ImageFormat.NV21, sz.width, sz.height, null);
+                    YuvImage yuv = new YuvImage(data, ImageFormat.NV21, prevW, prevH, null);
                     ByteArrayOutputStream out = new ByteArrayOutputStream();
-                    yuv.compressToJpeg(new Rect(0, 0, sz.width, sz.height), 75, out);
+                    yuv.compressToJpeg(new Rect(0, 0, prevW, prevH), 75, out);
                     lastJpeg = out.toByteArray();
                     frameSeq++;
                 } catch (Throwable t) { appendLog("NATIVE CAMERA: frame error " + t); }
             }
         });
+        cam.setErrorCallback(new Camera.ErrorCallback() {
+            public void onError(int error, Camera c) {
+                appendLog("NATIVE CAMERA: error code " + error + (error == Camera.CAMERA_ERROR_SERVER_DIED ? " (camera server died)" : ""));
+            }
+        });
         cam.startPreview();
         nativeWanted = true; nativeIdx = idx;
         Camera.Size cs = cam.getParameters().getPreviewSize();
+        prevW = cs.width; prevH = cs.height;
         appendLog("NATIVE CAMERA: preview started " + cs.width + "x" + cs.height);
         return null;
     }
@@ -293,11 +300,21 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onPause() { stopNativeCamera(); super.onPause(); }
+    protected void onPause() { appendLog("LIFECYCLE: onPause"); super.onPause(); }
+
+    @Override
+    protected void onStop() { appendLog("LIFECYCLE: onStop (camera released)"); stopNativeCamera(); super.onStop(); }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) { appendLog("LIFECYCLE: window focus " + hasFocus); super.onWindowFocusChanged(hasFocus); }
+
+    @Override
+    public void onConfigurationChanged(Configuration c) { appendLog("LIFECYCLE: configuration changed"); super.onConfigurationChanged(c); }
 
     @Override
     protected void onResume() {
         super.onResume();
+        appendLog("LIFECYCLE: onResume");
         if (nativeWanted && cam == null) { try { openCamera(nativeIdx); } catch (Throwable t) { appendLog("NATIVE CAMERA resume error: " + t); } }
     }
 

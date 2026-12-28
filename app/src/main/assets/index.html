@@ -5221,7 +5221,7 @@ const video = $("cam"), cv = $("view"), ctx = cv.getContext("2d");
 const camCanvas = document.createElement("canvas"); camCanvas.width = camCanvas.height = 0;
 const camCtx = camCanvas.getContext("2d");
 const camImg = new Image();
-let camHave = false, camSeq = -1, camBusy = false, nativeOn = false;
+let camHave = false, camSeq = -1, camBusy = false, nativeOn = false, camLastT = 0, camCount10 = 0, camRate0 = 0, camRestarts = 0;
 const SRC = NATIVECAM ? camCanvas : video;          // what the detector / drawing reads from
 const frameReady = () => NATIVECAM ? camHave : video.readyState >= 2;
 const srcW = () => NATIVECAM ? camCanvas.width : video.videoWidth;
@@ -5236,12 +5236,19 @@ function nativePump() {
         camBusy = true;
         camImg.onload = () => {
           if (camCanvas.width !== camImg.naturalWidth || camCanvas.height !== camImg.naturalHeight) { camCanvas.width = camImg.naturalWidth; camCanvas.height = camImg.naturalHeight; }
-          camCtx.drawImage(camImg, 0, 0); camHave = true; camSeq = seq; camBusy = false;
+          camCtx.drawImage(camImg, 0, 0); camHave = true; camSeq = seq; camBusy = false; camLastT = performance.now(); camCount10++;
         };
         camImg.onerror = () => { camBusy = false; };
         camImg.src = "data:image/jpeg;base64," + b64;
       }
     }
+    const now = performance.now();
+    if (camHave && now - camLastT > 4000) {          // the camera stopped sending pictures
+      camLastT = now; camRestarts++;
+      dbg("camera: no new picture for 4 s - restarting the camera (#" + camRestarts + ")");
+      const err = NATIVE.camStart(S.camIdx); if (err) dbg("camera restart error: " + err);
+    }
+    if (now - camRate0 > 10000) { if (camRate0) dbg("camera: " + (camCount10 / 10).toFixed(1) + " pictures/s"); camRate0 = now; camCount10 = 0; }
   } catch (e) { dbg("native frame error: " + e); }
   setTimeout(nativePump, 25);
 }
