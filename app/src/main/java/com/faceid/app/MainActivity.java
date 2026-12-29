@@ -139,12 +139,35 @@ public class MainActivity extends Activity {
         sp.edit().putString("log", all).commit();
     }
 
-    // Safe level: 0 = normal, 1 = CPU backend, 2 = CPU + plain camera settings.
-    // It goes up by one each time the app crashes while starting the camera.
+    // Two independent settings, saved on the device:
+    //   camera: "browser" (WebView camera) or "native" (the app's own Camera API)
+    //   gpu:    true (WebGL, fast) or false (CPU, slow but safest)
+    // Rockchip boards start with the native camera, because the WebView camera crashes there.
+    private static final String BASE = "https://appassets.androidplatform.net/assets/index.html";
+    private boolean isBoard() {
+        String h = (Build.HARDWARE + " " + Build.MANUFACTURER + " " + Build.BOARD).toLowerCase();
+        return h.contains("rockchip") || h.contains("rk3") || h.contains("rk35");
+    }
+    private String getCam() { return sp.getString("cam", isBoard() ? "native" : "browser"); }
+    private boolean getGpu() { return sp.getBoolean("gpu", true); }
+    private String buildUrl() { return BASE + "?cam=" + getCam() + "&gpu=" + (getGpu() ? 1 : 0); }
+    // After a crash: first switch to the app camera, then to the CPU engine. false = nothing left to try.
+    private boolean degrade() {
+        if (getCam().equals("browser")) { sp.edit().putString("cam", "native").commit(); return true; }
+        if (getGpu()) { sp.edit().putBoolean("gpu", false).commit(); return true; }
+        return false;
+    }
+
     private class Bridge {
         @JavascriptInterface public void cameraStarting() { sp.edit().putBoolean("pending", true).commit(); }
         @JavascriptInterface public void ready() { sp.edit().putBoolean("pending", false).commit(); appendLog("READY: first face detection worked"); }
         @JavascriptInterface public void log(String line) { appendLog(line); }
+        @JavascriptInterface public void setMode(String cam, boolean gpu) {
+            sp.edit().putString("cam", cam).putBoolean("gpu", gpu).putBoolean("pending", false).commit();
+            appendLog("MODE changed: camera=" + cam + " engine=" + (gpu ? "gpu" : "cpu"));
+            nativeWanted = false;
+            runOnUiThread(new Runnable() { public void run() { stopNativeCamera(); web.loadUrl(buildUrl()); } });
+        }
         @JavascriptInterface public int camCount() { try { return Camera.getNumberOfCameras(); } catch (Throwable t) { return 0; } }
         @JavascriptInterface public String camStart(int idx) { return startNativeCamera(idx); }
         @JavascriptInterface public void camStop() { nativeWanted = false; runOnUiThread(new Runnable() { public void run() { stopNativeCamera(); } }); }
@@ -170,18 +193,17 @@ public class MainActivity extends Activity {
             }
         });
 
-        int level = sp.getInt("level", 0);
         boolean wasPending = sp.getBoolean("pending", false);
         boolean needReport = wasPending || sp.getBoolean("running", false) || sp.getBoolean("report", false);
         String prevLog = sp.getString("log", "");
         if (wasPending) {                                // last run died while starting the camera
-            level = Math.min(2, level + 1);
-            sp.edit().putInt("level", level).putBoolean("pending", false).commit();
+            degrade();
+            sp.edit().putBoolean("pending", false).commit();
         }
         sp.edit().putString("log", "").putBoolean("running", true).putBoolean("report", false).commit();
 
         String info = "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") " + Build.MANUFACTURER + " "
-                + Build.MODEL + " hw=" + Build.HARDWARE + " abi=" + Build.SUPPORTED_ABIS[0] + " | safe level " + level;
+                + Build.MODEL + " hw=" + Build.HARDWARE + " abi=" + Build.SUPPORTED_ABIS[0] + " | camera=" + getCam() + " engine=" + (getGpu() ? "gpu" : "cpu");
         if (Build.VERSION.SDK_INT >= 26) {
             try { PackageInfo pi = WebView.getCurrentWebViewPackage(); if (pi != null) info += " | WebView " + pi.packageName + " " + pi.versionName; }
             catch (Throwable ignore) { }
@@ -211,13 +233,11 @@ public class MainActivity extends Activity {
                 // The web engine crashed (graphics driver, memory...). Do not crash the app:
                 // go one safe level up and start again.
                 appendLog("WEB ENGINE CRASHED: didCrash=" + d.didCrash());
-                int lvl = sp.getInt("level", 0);
                 sp.edit().putBoolean("pending", false).putBoolean("report", true).commit();
-                if (lvl >= 2) {
+                if (!degrade()) {
                     Toast.makeText(MainActivity.this, "The web engine keeps crashing on this device.", Toast.LENGTH_LONG).show();
                     finish();
                 } else {
-                    sp.edit().putInt("level", lvl + 1).commit();
                     recreate();
                 }
                 return true;
@@ -248,7 +268,7 @@ public class MainActivity extends Activity {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
 
-        startUrl = "https://appassets.androidplatform.net/assets/index.html?safe=" + level;
+        startUrl = buildUrl();
         if (needReport && prevLog.length() > 0) showReport(prevLog);
         else web.loadUrl(startUrl);
     }
@@ -278,8 +298,8 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("Use app camera", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
-                        sp.edit().putInt("level", 2).commit();
-                        startUrl = "https://appassets.androidplatform.net/assets/index.html?safe=2";
+                        sp.edit().putString("cam", "native").commit();
+                        startUrl = buildUrl();
                     }
                 })
                 .setOnDismissListener(new DialogInterface.OnDismissListener() {

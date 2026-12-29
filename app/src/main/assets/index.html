@@ -97,6 +97,10 @@
     <fieldset><legend>Status</legend><div id="status" class="info">Starting...</div></fieldset>
     <fieldset><legend id="listTitle">Saved faces (0)</legend><div id="list"></div><div id="storage"></div></fieldset>
 
+    <div id="modeBox" style="display:none;margin-top:12px;color:#555">
+      <div style="margin-bottom:6px">Camera: <select id="selCam"><option value="browser">Browser camera</option><option value="native">App camera</option></select></div>
+      <div>Engine: <select id="selGpu"><option value="1">GPU (fast)</option><option value="0">CPU (slow)</option></select></div>
+    </div>
     <div class="opts">
       <label><input type="checkbox" id="optMirror" checked> Mirror</label>
       <label><input type="checkbox" id="optDebug"> Show scores</label>
@@ -5160,9 +5164,12 @@ return a / b;`,aie=`
 
 <script>
 "use strict";
-const SAFE = parseInt(new URLSearchParams(location.search).get("safe") || "0", 10) || 0;
+const QS = new URLSearchParams(location.search);
+const SAFE = parseInt(QS.get("safe") || "0", 10) || 0;
+const USE_CPU = QS.get("gpu") === "0" || SAFE >= 1;                 // engine: GPU (WebGL) or CPU
+const WANT_NATIVECAM = QS.get("cam") === "native" || SAFE >= 2;     // camera: browser or the app's own
 const NATIVE = window.Android || null;   // bridge provided by the Android app (if any)
-const NATIVECAM = SAFE >= 2 && !!NATIVE && ("camStart" in NATIVE);
+const NATIVECAM = WANT_NATIVECAM && !!NATIVE && ("camStart" in NATIVE);
 const LOGS = [];
 function dbg(m) {
   const line = (performance.now() / 1000).toFixed(1) + "s " + m;
@@ -5177,8 +5184,8 @@ window.addEventListener("unhandledrejection", e => dbg("PROMISE ERROR: " + ((e.r
 // =====================================================================
 const CFG = {
   MODEL_URL: window.__MODEL_URL || "https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/",
-  BACKEND: SAFE >= 1 ? "cpu" : "webgl",         // "webgl" (fast, uses GPU) or "cpu"
-  DET_SIZE: SAFE >= 1 ? 224 : 320,            // detector input: 160 / 224 / 320 / 416 (smaller = faster)
+  BACKEND: USE_CPU ? "cpu" : "webgl",         // "webgl" (fast, uses GPU) or "cpu"
+  DET_SIZE: USE_CPU ? 224 : 320,            // detector input: 160 / 224 / 320 / 416 (smaller = faster)
   DET_SCORE: 0.5,           // face detector confidence
 
   DIST_THRESHOLD: 0.50,     // max distance to accept a face. LOWER = stricter.
@@ -5186,7 +5193,7 @@ const CFG = {
                             // Tick "Show scores" and set this between your two numbers.
   MARGIN: 0.04,             // with 2+ saved people the best must beat the 2nd by this much
   TOPK: 5,                  // average of the best K photos of each person
-  RECOG_MS: 350,            // wait at least this long between recognitions of one face
+  RECOG_MS: USE_CPU ? 1500 : 350,            // wait at least this long between recognitions of one face
 
   PER_STEP: 6,              // photos per head position (5 positions)
   YAW_T: 0.14,              // how far to turn left/right (lower = easier)
@@ -5797,6 +5804,13 @@ function updateButtons() {
 function bindUI() {
   $("logBtn").onclick = e => { e.preventDefault(); $("logText").value = LOGS.join("\n"); $("logbox").style.display = "block"; };
   $("logClose").onclick = () => { $("logbox").style.display = "none"; };
+  if (NATIVE && ("setMode" in NATIVE)) {               // choose camera / engine inside the Android app
+    $("modeBox").style.display = "block";
+    $("selCam").value = NATIVECAM ? "native" : "browser";
+    $("selGpu").value = USE_CPU ? "0" : "1";
+    const apply = () => { try { NATIVE.setMode($("selCam").value, $("selGpu").value === "1"); } catch (e) { dbg("setMode failed: " + e); } };
+    $("selCam").onchange = apply; $("selGpu").onchange = apply;
+  }
   $("saveBtn").onclick = actionSave;
   $("removeBtn").onclick = actionRemove;
   $("cancelBtn").onclick = () => cancelCollect("Save cancelled");
@@ -5838,8 +5852,8 @@ async function loadModels() {
 }
 
 async function init() {
-  dbg("start: safe level " + SAFE + " | " + navigator.userAgent);
-  if (SAFE === 0) {
+  dbg("start: camera=" + (NATIVECAM ? "app" : "browser") + " engine=" + (USE_CPU ? "cpu" : "gpu") + " | " + navigator.userAgent);
+  if (!USE_CPU) {
     dbg("probe: creating a WebGL context");
     try {
       const c = document.createElement("canvas"), g = c.getContext("webgl2") || c.getContext("webgl");
