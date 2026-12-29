@@ -210,6 +210,7 @@ public class MainActivity extends Activity {
         }
         appendLog("APP: " + info);
 
+        WebView.setWebContentsDebuggingEnabled(true);     // lets chrome://inspect on a PC profile the page
         web = new WebView(this);
         setContentView(web);
         web.addJavascriptInterface(new Bridge(), "Android");
